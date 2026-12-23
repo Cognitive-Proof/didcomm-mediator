@@ -13,11 +13,11 @@ use axum::{
     Json, Router,
 };
 use futures_util::{SinkExt, StreamExt};
+use owt_didcomm::DIDCOMM_ENCRYPTED_MEDIA_TYPE;
 use serde_json::json;
 use tokio::sync::mpsc;
 
 use crate::{
-    didcomm::envelope::MEDIA_TYPE_ENCRYPTED,
     mediator::{Mediator, Transport},
     protocol,
 };
@@ -69,7 +69,11 @@ async fn invitation(State(s): State<AppState>) -> Json<serde_json::Value> {
 /// `return_route`) comes back in the response; otherwise 202.
 async fn didcomm_post(State(s): State<AppState>, body: String) -> Response {
     match s.mediator.receive(&body, &Transport::Http).await {
-        Ok(Some(reply)) => ([(header::CONTENT_TYPE, MEDIA_TYPE_ENCRYPTED)], reply).into_response(),
+        Ok(Some(reply)) => (
+            [(header::CONTENT_TYPE, DIDCOMM_ENCRYPTED_MEDIA_TYPE)],
+            reply,
+        )
+            .into_response(),
         Ok(None) => StatusCode::ACCEPTED.into_response(),
         Err(e) => {
             tracing::info!("DIDComm message refused: {e:#}");

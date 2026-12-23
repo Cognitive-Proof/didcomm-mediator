@@ -178,20 +178,19 @@ impl Store {
                     .try_into()
                     .map_err(|_| anyhow!("stored key is not 32 bytes"))
             };
-            Ok(KeyPair::from_bytes(
-                bytes(&doc.ed25519)?,
-                bytes(&doc.x25519)?,
-            ))
+            Ok(KeyPair {
+                ed25519: bytes(&doc.ed25519)?,
+                x25519: bytes(&doc.x25519)?,
+            })
         };
         if let Some(doc) = self.settings.find_one(doc! { "_id": KEYS_ID }).await? {
             return decode(doc);
         }
         let keys = KeyPair::generate();
-        let (ed, x) = keys.to_bytes();
         let doc = KeysDoc {
             id: KEYS_ID.into(),
-            ed25519: B64.encode(ed),
-            x25519: B64.encode(x),
+            ed25519: B64.encode(keys.ed25519),
+            x25519: B64.encode(keys.x25519),
             created_at: DateTime::now(),
         };
         match self.settings.insert_one(doc).await {

@@ -9,19 +9,21 @@ use std::{
 };
 
 use anyhow::{anyhow, bail, Context as _, Result};
-use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-use didcomm::{Attachment, AttachmentData, Message, UnpackOptions};
+use base64::{
+    engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD},
+    Engine as _,
+};
+use owt_didcomm::{
+    did::did_of, Attachment, DidResolver as _, Identity, Message, DIDCOMM_ENCRYPTED_MEDIA_TYPE,
+};
 use serde_json::{json, Value};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::{
     didcomm::{
-        envelope,
-        keys::KeyPair,
-        new_id, now,
+        new_id,
         oob::{Invitation, INVITATION_TYPE},
-        peer,
-        resolver::{Resolver, SecretStore},
+        resolver::Resolver,
     },
     protocol::{self, problem},
     store::{QueueStatus, QueuedMessage, Store},
@@ -69,8 +71,8 @@ pub struct Mediator {
     /// in grants.
     pub did: String,
     pub store: Store,
+    identity: Identity,
     resolver: Resolver,
-    secrets: SecretStore,
     limits: Limits,
     /// Client DID → its WebSocket sessions with live delivery on.
     live: Mutex<HashMap<String, Vec<LiveSession>>>,
@@ -81,22 +83,16 @@ impl Mediator {
     /// Loads (or creates) the keys from `store`. `origin` is where clients
     /// and senders reach the mediator, e.g. `https://mediator.example`.
     pub async fn new(store: Store, origin: &str, limits: Limits) -> Result<Self> {
-        let keys: KeyPair = store.mediator_keys().await?;
+        let keys = store.mediator_keys().await?;
         let origin = origin.trim_end_matches('/');
         let ws_origin = origin.replacen("http", "ws", 1);
         // HTTP first: senders use the first DIDComm service.
-        let did = peer::create(
-            &keys,
-            &[format!("{origin}/didcomm"), format!("{ws_origin}/ws")],
-        );
-        let (x_kid, ed_kid) = peer::kids(&did);
-        let secrets = SecretStore::default();
-        secrets.insert(keys.secrets(&x_kid, &ed_kid));
+        let identity = keys.identity(&[&format!("{origin}/didcomm"), &format!("{ws_origin}/ws")]);
         Ok(Self {
-            did,
+            did: identity.did().to_string(),
             store,
+            identity,
             resolver: Resolver::default(),
-            secrets,
             limits,
             live: Mutex::new(HashMap::new()),
             next_session: AtomicU64::new(1),
@@ -137,13 +133,8 @@ impl Mediator {
     /// message was refused before a reply could be made (undecryptable,
     /// unauthenticated).
     pub async fn receive(&self, packed: &str, transport: &Transport) -> Result<Option<String>> {
-        let options = UnpackOptions {
-            expect_decrypt_by_all_keys: false,
-            unwrap_re_wrapping_forward: false,
-        };
-        let (msg, meta) = Message::unpack(packed, &self.resolver, &self.secrets, &options)
-            .await
-            .map_err(|e| anyhow!("unpack: {e}"))?;
+        let unpacked = self.identity.unpack(packed.as_bytes(), &self.resolver)?;
+        let (msg, meta) = (unpacked.message, unpacked.metadata);
         if !meta.encrypted {
             bail!("only encrypted messages are accepted");
         }
@@ -159,12 +150,6 @@ impl Mediator {
             .from
             .clone()
             .ok_or_else(|| anyhow!("message has no `from`"))?;
-        let sender_kid = meta
-            .encrypted_from_kid
-            .ok_or_else(|| anyhow!("no sender key"))?;
-        if !sender_kid.starts_with(&format!("{from}#")) {
-            bail!("`from` {from} does not match the encrypting key {sender_kid}");
-        }
 
         let reply = match self.handle(&msg, &from, transport).await {
             Ok(reply) => reply,
@@ -180,33 +165,29 @@ impl Mediator {
             tracing::debug!(type_ = reply.type_, "reply dropped: no return_route");
             return Ok(None);
         }
-        Ok(Some(self.pack(&reply, &from).await?))
+        Ok(Some(self.pack(&reply, &from)?))
     }
 
-    async fn pack(&self, msg: &Message, to: &str) -> Result<String> {
-        envelope::pack(msg, to, &self.did, &self.resolver, &self.secrets).await
+    fn pack(&self, msg: &Message, to: &str) -> Result<String> {
+        let to = self.resolver.resolve(to)?;
+        Ok(self.identity.pack(msg, &to)?.to_string())
+    }
+
+    /// `msg`, from the mediator to `to`.
+    fn address(&self, mut msg: Message, to: &str) -> Message {
+        msg.from = Some(self.did.clone());
+        msg.to = Some(vec![to.to_string()]);
+        msg
     }
 
     fn reply(&self, to: &Message, from: &str, type_: &str, body: Value) -> Message {
-        Message::build(new_id(), type_.into(), body)
-            .from(self.did.clone())
-            .to(from.to_string())
-            .thid(to.thid.clone().unwrap_or_else(|| to.id.clone()))
-            .created_time(now())
-            .finalize()
+        self.address(Message::new(type_, body).thid(to.thread_id()), from)
     }
 
     fn problem(&self, to: &Message, from: &str, code: &str, comment: &str) -> Message {
-        Message::build(
-            new_id(),
-            protocol::PROBLEM_REPORT.into(),
-            json!({ "code": code, "comment": comment }),
-        )
-        .from(self.did.clone())
-        .to(from.to_string())
-        .pthid(to.thid.clone().unwrap_or_else(|| to.id.clone()))
-        .created_time(now())
-        .finalize()
+        let body = json!({ "code": code, "comment": comment });
+        let report = Message::new(protocol::PROBLEM_REPORT, body).pthid(to.thread_id());
+        self.address(report, from)
     }
 
     async fn handle(
@@ -332,7 +313,7 @@ impl Mediator {
                     return Ok(Some(self.status(msg, from, recipient).await?));
                 }
                 let mut delivery = self.delivery(from, recipient, &queued);
-                delivery.thid = Some(msg.thid.clone().unwrap_or_else(|| msg.id.clone()));
+                delivery.thid = Some(msg.thread_id().to_string());
                 Ok(Some(delivery))
             }
             protocol::MESSAGES_RECEIVED => {
@@ -411,22 +392,17 @@ impl Mediator {
         let attachments = queued
             .iter()
             .map(|q| {
-                Attachment::base64(B64.encode(&q.message))
-                    .id(q.id.clone())
-                    .media_type(envelope::MEDIA_TYPE_ENCRYPTED.into())
-                    .finalize()
+                Attachment::base64(q.id.clone(), q.message.as_bytes())
+                    .media_type(DIDCOMM_ENCRYPTED_MEDIA_TYPE)
             })
             .collect();
         let mut body = json!({});
         if let Some(r) = recipient {
             body["recipient_did"] = r.into();
         }
-        Message::build(new_id(), protocol::DELIVERY.into(), body)
-            .from(self.did.clone())
-            .to(client.to_string())
-            .created_time(now())
-            .attachments(attachments)
-            .finalize()
+        let mut delivery = Message::new(protocol::DELIVERY, body);
+        delivery.attachments = Some(attachments);
+        self.address(delivery, client)
     }
 
     /// Queues a forwarded message for its recipient's client, and delivers
@@ -438,7 +414,7 @@ impl Mediator {
             .as_str()
             .ok_or_else(|| anyhow!("forward has no `next`"))?;
         let inner = forwarded_message(msg)?;
-        let recipient = next.split_once('#').map_or(next, |(did, _)| did);
+        let recipient = did_of(next);
         let Some(client) = self.store.recipient_client(recipient).await? else {
             tracing::info!(recipient, "forward dropped: unknown recipient");
             return Ok(());
@@ -460,7 +436,7 @@ impl Mediator {
         if !sessions.is_empty() {
             // It stays queued until the client acknowledges it.
             let delivery = self.delivery(&client, Some(recipient), &[queued]);
-            let packed = self.pack(&delivery, &client).await?;
+            let packed = self.pack(&delivery, &client)?;
             for tx in sessions {
                 let _ = tx.send(packed.clone());
             }
@@ -476,18 +452,16 @@ fn forwarded_message(msg: &Message) -> Result<String> {
         .as_ref()
         .and_then(|a| a.first())
         .ok_or_else(|| anyhow!("forward has no attachment"))?;
-    let json: Value = match &attachment.data {
-        AttachmentData::Json { value } => value.json.clone(),
-        AttachmentData::Base64 { value } => serde_json::from_slice(
-            &B64.decode(&value.base64)
-                .or_else(|_| {
-                    base64::engine::general_purpose::URL_SAFE_NO_PAD
-                        .decode(value.base64.trim_end_matches('='))
-                })
-                .context("forward attachment is not base64")?,
-        )
-        .context("forward attachment is not JSON")?,
-        AttachmentData::Links { .. } => bail!("forward attachments by link are not supported"),
+    let json = if let Some(json) = attachment.data.get("json") {
+        json.clone()
+    } else if let Some(base64) = attachment.data["base64"].as_str() {
+        let bytes = B64
+            .decode(base64)
+            .or_else(|_| URL_SAFE_NO_PAD.decode(base64.trim_end_matches('=')))
+            .context("forward attachment is not base64")?;
+        serde_json::from_slice(&bytes).context("forward attachment is not JSON")?
+    } else {
+        bail!("forward attachments by link are not supported");
     };
     if json.get("ciphertext").is_none() {
         bail!("forwarded message is not encrypted");
@@ -497,12 +471,7 @@ fn forwarded_message(msg: &Message) -> Result<String> {
 
 /// `return_route: "all"` or `"thread"` on a message.
 fn wants_return_route(msg: &Message) -> bool {
-    matches!(
-        msg.extra_headers
-            .get("return_route")
-            .and_then(Value::as_str),
-        Some("all" | "thread")
-    )
+    matches!(msg.return_route.as_deref(), Some("all" | "thread"))
 }
 
 /// Discover Features 2.0: the protocols matching the queries.

@@ -9,7 +9,7 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use didcomm_mediator::{
     client::{MediationClient, ProblemReport, Sender},
-    didcomm::{keys::KeyPair, peer},
+    didcomm::Identity,
     http::router,
     mediator::{Limits, Mediator},
     protocol::{self, problem},
@@ -248,8 +248,8 @@ async fn clients_are_isolated_and_bad_requests_refused() {
     );
 
     // Mail for a DID nobody registered is dropped.
-    let stranger = peer::create(&KeyPair::generate(), &[routing]);
-    bob.send(&stranger, NOTE, json!({})).await.unwrap();
+    let stranger = Identity::generate(&[&routing]);
+    bob.send(stranger.did(), NOTE, json!({})).await.unwrap();
     assert_eq!(server.store.count(wallet.did(), None).await.unwrap(), 1);
     assert_eq!(server.store.count(mallory.did(), None).await.unwrap(), 0);
 
