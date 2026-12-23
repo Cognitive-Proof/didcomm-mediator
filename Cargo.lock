@@ -1713,6 +1713,7 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 [[package]]
 name = "owt-didcomm"
 version = "0.1.0"
+source = "git+https://github.com/Cognitive-Proof/didcomm-tauri-wallet?tag=v0.1.0#481788e3647ffc68c4459c962a87ecd65cd5b49b"
 dependencies = [
  "aes",
  "aes-gcm",
