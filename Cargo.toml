@@ -20,7 +20,7 @@ axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
 futures-util = "0.3"
 mongodb = "3"
-# DIDComm v2, from Open Wallet Tauri (a private repository)
+# DIDComm v2, from Open Wallet Tauri
 owt-didcomm = { git = "https://github.com/Cognitive-Proof/didcomm-tauri-wallet", tag = "v0.1.0" }
 rand_core = { version = "0.6", features = ["getrandom"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }

@@ -1,3 +1,0 @@
-# The DIDComm crates are in a private repository: fetch them with git, which has your GitHub sign-in
-[net]
-git-fetch-with-cli = true

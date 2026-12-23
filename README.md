@@ -19,8 +19,7 @@ keeps a WebSocket open and gets messages as they arrive.
 ## Run it
 
 DIDComm comes from the `owt-didcomm` crate, which Cargo fetches from
-[Open Wallet Tauri](https://github.com/Cognitive-Proof/didcomm-tauri-wallet). That repository is private, so git
-must be signed in to a GitHub account that can read it.
+[Open Wallet Tauri](https://github.com/Cognitive-Proof/didcomm-tauri-wallet).
 
 ```bash
 docker compose up -d
