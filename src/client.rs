@@ -4,7 +4,7 @@
 //! ask for mediation, make DIDs whose mail goes to the mediator, and pick the
 //! mail up (over HTTP when it wakes, or live over a WebSocket while it is
 //! open). [`Sender`] is any other agent sending to such a DID: nothing about
-//! it is mediator-specific, since the `didcomm` crate wraps the message in
+//! it is mediator-specific: like any sender, it wraps the message in
 //! `forward` when the recipient's DID document names a mediator.
 
 use std::{
@@ -15,22 +15,17 @@ use std::{
 
 use anyhow::{anyhow, bail, Context as _, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-use didcomm::{AttachmentData, Message, UnpackOptions};
 use futures_util::{SinkExt, StreamExt};
+use owt_didcomm::{
+    did::{did_of, resolve_local},
+    envelope::{unpack, wrap_in_forwards},
+    routing::route_to,
+    Identity, LocalResolver, Message, DIDCOMM_ENCRYPTED_MEDIA_TYPE,
+};
 use serde_json::{json, Value};
 use tokio_tungstenite::{tungstenite::Message as WsMessage, MaybeTlsStream, WebSocketStream};
 
-use crate::{
-    didcomm::{
-        envelope::{self, MEDIA_TYPE_ENCRYPTED},
-        keys::KeyPair,
-        new_id, now,
-        oob::Invitation,
-        peer,
-        resolver::{Resolver, SecretStore},
-    },
-    protocol,
-};
+use crate::{didcomm::oob::Invitation, protocol};
 
 /// A problem report from the mediator.
 #[derive(Debug, Clone)]
@@ -84,12 +79,12 @@ type Ws = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 pub struct MediationClient {
     /// Our connection DID with the mediator (no endpoint: replies come back
     /// on the request's own HTTP response or WebSocket).
-    did: String,
+    identity: Identity,
     mediator_did: String,
     http_endpoint: String,
     ws_endpoint: Option<String>,
-    resolver: Resolver,
-    secrets: SecretStore,
+    /// The DIDs whose mail goes to the mediator.
+    recipients: Arc<Mutex<Vec<Identity>>>,
     http: reqwest::Client,
     routing_did: Arc<Mutex<Option<String>>>,
 }
@@ -98,27 +93,19 @@ impl MediationClient {
     /// Connects to the mediator of an Out-of-Band invitation URL.
     pub fn from_invitation(invitation_url: &str) -> Result<Self> {
         let invitation = Invitation::from_url(invitation_url)?;
-        let doc = peer::resolve(&invitation.from).context("mediator DID")?;
-        let endpoints = peer::endpoints(&doc);
-        let http_endpoint = endpoints
-            .iter()
-            .find(|e| e.starts_with("http"))
-            .cloned()
-            .ok_or_else(|| anyhow!("the mediator has no HTTP endpoint"))?;
-        let ws_endpoint = endpoints.iter().find(|e| e.starts_with("ws")).cloned();
-
-        let keys = KeyPair::generate();
-        let did = peer::create(&keys, &[]);
-        let (x_kid, ed_kid) = peer::kids(&did);
-        let secrets = SecretStore::default();
-        secrets.insert(keys.secrets(&x_kid, &ed_kid));
+        let doc = resolve_local(&invitation.from).context("mediator DID")?;
+        let endpoint = |scheme: &str| {
+            let services = doc.didcomm_v2_services();
+            let mut uris = services.iter().map(|s| s.uri.clone());
+            uris.find(|uri| uri.starts_with(scheme))
+        };
         Ok(Self {
-            did,
+            identity: Identity::generate(&[]),
+            http_endpoint: endpoint("http")
+                .ok_or_else(|| anyhow!("the mediator has no HTTP endpoint"))?,
+            ws_endpoint: endpoint("ws"),
             mediator_did: invitation.from,
-            http_endpoint,
-            ws_endpoint,
-            resolver: Resolver::default(),
-            secrets,
+            recipients: Arc::default(),
             http: reqwest::Client::new(),
             routing_did: Arc::default(),
         })
@@ -126,7 +113,7 @@ impl MediationClient {
 
     /// Our connection DID with the mediator.
     pub fn did(&self) -> &str {
-        &self.did
+        self.identity.did()
     }
 
     pub fn mediator_did(&self) -> &str {
@@ -139,30 +126,25 @@ impl MediationClient {
     }
 
     fn message(&self, type_: &str, body: Value) -> Message {
-        Message::build(new_id(), type_.into(), body)
-            .from(self.did.clone())
-            .to(self.mediator_did.clone())
-            .created_time(now())
-            .header("return_route".into(), json!("all"))
-            .finalize()
+        let mut msg = message(type_, body, self.did(), &self.mediator_did);
+        msg.return_route = Some("all".into());
+        msg
+    }
+
+    fn pack(&self, msg: &Message) -> Result<String> {
+        let mediator = resolve_local(&self.mediator_did)?;
+        Ok(self.identity.pack(msg, &mediator)?.to_string())
     }
 
     /// Sends a message to the mediator over HTTP and returns its reply.
     /// A problem report comes back as a [`ProblemReport`] error.
     pub async fn request(&self, type_: &str, body: Value) -> Result<Message> {
         let msg = self.message(type_, body);
-        let packed = envelope::pack(
-            &msg,
-            &self.mediator_did,
-            &self.did,
-            &self.resolver,
-            &self.secrets,
-        )
-        .await?;
+        let packed = self.pack(&msg)?;
         let response = self
             .http
             .post(&self.http_endpoint)
-            .header("content-type", MEDIA_TYPE_ENCRYPTED)
+            .header("content-type", DIDCOMM_ENCRYPTED_MEDIA_TYPE)
             .body(packed)
             .send()
             .await
@@ -174,7 +156,7 @@ impl MediationClient {
         if text.is_empty() {
             bail!("the mediator sent no reply to {type_}");
         }
-        let reply = self.open_from_mediator(&text).await?;
+        let reply = self.open_from_mediator(&text)?;
         let thread = reply.thid.as_deref().or(reply.pthid.as_deref());
         if thread != Some(msg.id.as_str()) {
             bail!("reply is not in the request's thread");
@@ -183,10 +165,11 @@ impl MediationClient {
     }
 
     /// Unpacks a message from the mediator; a problem report is an error.
-    async fn open_from_mediator(&self, packed: &str) -> Result<Message> {
-        let r = envelope::unpack(packed, &self.resolver, &self.secrets).await?;
-        if r.from != self.mediator_did {
-            bail!("message from {}, not the mediator", r.from);
+    fn open_from_mediator(&self, packed: &str) -> Result<Message> {
+        let r = self.identity.unpack(packed.as_bytes(), &LocalResolver)?;
+        let proven = r.metadata.authenticated && !r.metadata.anonymous_sender;
+        if !proven || r.message.from.as_ref() != Some(&self.mediator_did) {
+            bail!("message from {:?}, not the mediator", r.message.from);
         }
         if r.message.type_ == protocol::PROBLEM_REPORT {
             return Err(ProblemReport {
@@ -226,10 +209,9 @@ impl MediationClient {
         let routing = self
             .routing_did()
             .ok_or_else(|| anyhow!("request mediation first"))?;
-        let keys = KeyPair::generate();
-        let did = peer::create(&keys, &[routing]);
-        let (x_kid, ed_kid) = peer::kids(&did);
-        self.secrets.insert(keys.secrets(&x_kid, &ed_kid));
+        let recipient = Identity::generate(&[&routing]);
+        let did = recipient.did().to_string();
+        self.recipients.lock().unwrap().push(recipient);
         let result = self.update_recipient(&did, "add").await?;
         if result != "success" {
             bail!("the mediator did not register {did}: {result}");
@@ -284,7 +266,7 @@ impl MediationClient {
         if reply.type_ != protocol::DELIVERY {
             return Ok(vec![]); // a status: nothing waits
         }
-        let (delivered, ids) = self.open_delivery(&reply).await;
+        let (delivered, ids) = self.open_delivery(&reply);
         if !ids.is_empty() {
             self.request(
                 protocol::MESSAGES_RECEIVED,
@@ -310,25 +292,21 @@ impl MediationClient {
     /// Decrypts a `delivery`'s messages. Returns them and the ids of every
     /// attachment, including ones we couldn't read: those are acknowledged
     /// too, or they would come back forever.
-    async fn open_delivery(&self, delivery: &Message) -> (Vec<Delivered>, Vec<String>) {
+    fn open_delivery(&self, delivery: &Message) -> (Vec<Delivered>, Vec<String>) {
         let mut out = vec![];
         let mut ids = vec![];
         for a in delivery.attachments.iter().flatten() {
             let Some(id) = a.id.clone() else { continue };
             ids.push(id.clone());
-            let packed = match &a.data {
-                AttachmentData::Base64 { value } => B64
-                    .decode(&value.base64)
-                    .ok()
-                    .and_then(|b| String::from_utf8(b).ok()),
-                AttachmentData::Json { value } => Some(value.json.to_string()),
-                AttachmentData::Links { .. } => None,
+            let packed = match a.data["base64"].as_str() {
+                Some(base64) => B64.decode(base64).ok(),
+                None => a.data.get("json").map(|json| json.to_string().into_bytes()),
             };
             let Some(packed) = packed else {
                 tracing::warn!(id, "unreadable delivery attachment");
                 continue;
             };
-            match self.open(&packed).await {
+            match self.open(&packed) {
                 Ok((message, from, to)) => out.push(Delivered {
                     id,
                     message,
@@ -342,36 +320,16 @@ impl MediationClient {
     }
 
     /// Decrypts a message sent to one of our recipient DIDs.
-    async fn open(&self, packed: &str) -> Result<(Message, Option<String>, String)> {
-        let (message, meta) = Message::unpack(
-            packed,
-            &self.resolver,
-            &self.secrets,
-            &UnpackOptions::default(),
-        )
-        .await
-        .map_err(|e| anyhow!("unpack: {e}"))?;
+    fn open(&self, packed: &[u8]) -> Result<(Message, Option<String>, String)> {
+        let recipients = self.recipients.lock().unwrap().clone();
+        let unpacked = unpack(packed, &LocalResolver, &recipients)?;
+        let (message, meta) = (unpacked.message, unpacked.metadata);
         if !meta.encrypted {
             bail!("not encrypted");
         }
-        let from = if meta.authenticated && !meta.anonymous_sender {
-            let from = message.from.clone().ok_or_else(|| anyhow!("no `from`"))?;
-            let kid = meta.encrypted_from_kid.unwrap_or_default();
-            if !kid.starts_with(&format!("{from}#")) {
-                bail!("`from` {from} does not match the encrypting key {kid}");
-            }
-            Some(from)
-        } else {
-            None
-        };
-        let to = meta
-            .encrypted_to_kids
-            .and_then(|k| k.into_iter().next())
-            .map(|kid| {
-                kid.split_once('#')
-                    .map_or(kid.clone(), |(d, _)| d.to_string())
-            })
-            .unwrap_or_default();
+        let proven = meta.authenticated && !meta.anonymous_sender;
+        let from = message.from.clone().filter(|_| proven);
+        let to = did_of(&meta.recipient_kid.unwrap_or_default()).to_string();
         Ok((message, from, to))
     }
 
@@ -412,9 +370,7 @@ pub struct LiveSession {
 
 impl LiveSession {
     async fn send(&mut self, type_: &str, body: Value) -> Result<()> {
-        let c = &self.client;
-        let msg = c.message(type_, body);
-        let packed = envelope::pack(&msg, &c.mediator_did, &c.did, &c.resolver, &c.secrets).await?;
+        let packed = self.client.pack(&self.client.message(type_, body))?;
         self.stream.send(WsMessage::text(packed)).await?;
         Ok(())
     }
@@ -434,7 +390,7 @@ impl LiveSession {
                 },
                 None => bail!("the mediator closed the WebSocket"),
             };
-            let msg = self.client.open_from_mediator(&text).await?;
+            let msg = self.client.open_from_mediator(&text)?;
             match msg.type_.as_str() {
                 protocol::STATUS => {
                     if Status::from_body(&msg.body).message_count > 0 {
@@ -443,7 +399,7 @@ impl LiveSession {
                     }
                 }
                 protocol::DELIVERY => {
-                    let (delivered, ids) = self.client.open_delivery(&msg).await;
+                    let (delivered, ids) = self.client.open_delivery(&msg);
                     if !ids.is_empty() {
                         self.send(
                             protocol::MESSAGES_RECEIVED,
@@ -483,9 +439,7 @@ impl LiveSession {
 /// An agent that sends to other DIDs, through their mediators if their DID
 /// documents name one. Its own DID has no endpoint.
 pub struct Sender {
-    did: String,
-    resolver: Resolver,
-    secrets: SecretStore,
+    identity: Identity,
     http: reqwest::Client,
 }
 
@@ -497,67 +451,45 @@ impl Default for Sender {
 
 impl Sender {
     pub fn new() -> Self {
-        let keys = KeyPair::generate();
-        let did = peer::create(&keys, &[]);
-        let (x_kid, ed_kid) = peer::kids(&did);
-        let secrets = SecretStore::default();
-        secrets.insert(keys.secrets(&x_kid, &ed_kid));
         Self {
-            did,
-            resolver: Resolver::default(),
-            secrets,
+            identity: Identity::generate(&[]),
             http: reqwest::Client::new(),
         }
     }
 
     pub fn did(&self) -> &str {
-        &self.did
+        self.identity.did()
     }
 
-    /// Sends a `type_` message with `body` to `to`; returns its id.
+    /// Sends a `type_` message with `body` to `to`; returns its id. It is
+    /// authcrypted to `to`, wrapped for `to`'s mediator, and POSTed to the
+    /// endpoint `to`'s DID document leads to.
     pub async fn send(&self, to: &str, type_: &str, body: Value) -> Result<String> {
-        let msg = Message::build(new_id(), type_.into(), body)
-            .from(self.did.clone())
-            .to(to.to_string())
-            .created_time(now())
-            .finalize();
-        send_message(
-            &msg,
-            to,
-            &self.did,
-            &self.resolver,
-            &self.secrets,
-            &self.http,
-        )
-        .await?;
+        let msg = message(type_, body, self.did(), to);
+        let doc = resolve_local(to)?;
+        let route = route_to(&doc, &LocalResolver, |uri| uri.starts_with("http"))
+            .ok_or_else(|| anyhow!("{to} has no DIDComm service over HTTP"))?;
+        let packed = self.identity.pack(&msg, &doc)?;
+        let packed = wrap_in_forwards(packed, to, &route.routing_keys, &LocalResolver)?;
+        let endpoint = route.uri;
+        let response = self
+            .http
+            .post(&endpoint)
+            .header("content-type", DIDCOMM_ENCRYPTED_MEDIA_TYPE)
+            .body(packed.to_string())
+            .send()
+            .await
+            .with_context(|| format!("POST {endpoint}"))?;
+        if !response.status().is_success() {
+            bail!("{endpoint} answered HTTP {}", response.status());
+        }
         Ok(msg.id)
     }
 }
 
-/// Authcrypts `msg` from `from` to `to`, wraps it for `to`'s mediator, and
-/// POSTs it to the endpoint `to`'s DID document leads to.
-pub async fn send_message(
-    msg: &Message,
-    to: &str,
-    from: &str,
-    resolver: &Resolver,
-    secrets: &SecretStore,
-    http: &reqwest::Client,
-) -> Result<()> {
-    let (packed, endpoint) = envelope::pack_routed(msg, to, from, resolver, secrets).await?;
-    let endpoint = endpoint.ok_or_else(|| anyhow!("{to} has no DIDComm service"))?;
-    if !endpoint.starts_with("http") {
-        bail!("can only send over HTTP, not to {endpoint}");
-    }
-    let response = http
-        .post(&endpoint)
-        .header("content-type", MEDIA_TYPE_ENCRYPTED)
-        .body(packed)
-        .send()
-        .await
-        .with_context(|| format!("POST {endpoint}"))?;
-    if !response.status().is_success() {
-        bail!("{endpoint} answered HTTP {}", response.status());
-    }
-    Ok(())
+fn message(type_: &str, body: Value, from: &str, to: &str) -> Message {
+    let mut msg = Message::new(type_, body);
+    msg.from = Some(from.to_string());
+    msg.to = Some(vec![to.to_string()]);
+    msg
 }

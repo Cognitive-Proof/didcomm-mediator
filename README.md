@@ -5,7 +5,7 @@ A simple DIDComm v2 **mediator**, with MongoDB for storage.
 A mediator is an always-online agent that takes messages for wallets that are often offline,
 such as phones, and holds them until the wallet picks them up. A wallet puts the mediator's DID
 in its own DIDs' service endpoints. Anyone sending to those DIDs then wraps the message in a
-`forward` encrypted to the mediator (the `didcomm` crate does this by itself), and the mediator
+`forward` encrypted to the mediator (DIDComm libraries do this by themselves), and the mediator
 queues it without being able to read it. When the phone wakes up it asks what is waiting, or
 keeps a WebSocket open and gets messages as they arrive.
 
@@ -17,6 +17,9 @@ keeps a WebSocket open and gets messages as they arrive.
 | Trust Ping 2.0, Discover Features 2.0, Report Problem 2.0 | |
 
 ## Run it
+
+DIDComm comes from the `owt-didcomm` crate, which Cargo takes from a checkout of Open Wallet Tauri
+next to this one (`../Open_Wallet_Tauri`).
 
 ```bash
 docker compose up -d
@@ -64,9 +67,8 @@ let d = live.next().await?;
 ```
 
 `create_recipient_did` makes a `did:peer:2` whose service endpoint is the mediator's DID, and
-registers it with `recipient-update`. Senders need nothing special: `Sender::send` packs to the
-DID as usual, and the `didcomm` crate wraps the message in `forward` because the DID's service
-points at a mediator.
+registers it with `recipient-update`. Senders need nothing special: like any DIDComm sender,
+`Sender::send` wraps the message in `forward` because the DID's service points at a mediator.
 
 Messages stay queued until the wallet acknowledges them with `messages-received`. This
 includes messages pushed live, so a message is not lost if the socket drops before it arrives.
@@ -122,8 +124,8 @@ drops at the end. Set `MONGODB_URI` to use another server. The tests cover:
 - **Only did:peer is resolved.** That covers recipients made by `MediationClient` and Credo-style
   did:peer:2 and did:peer:4. Senders must be resolvable for authcrypted forwards.
 
-The DIDComm building blocks in `src/didcomm/` (did:peer:2 and did:peer:4, envelopes, OOB) are
-adapted from [did-com-o-tron](https://github.com/Cognitive-Proof/did-com-o-tron).
+Messages, envelopes and DIDs are Open Wallet Tauri's `owt-didcomm`. `src/didcomm/` has what the
+mediator adds: its keys, a resolver that remembers its clients' DIDs, and OOB invitations.
 
 ## License
 
